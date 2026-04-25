@@ -1,0 +1,1159 @@
+#!/usr/bin/env python3
+"""
+FKFS Wind Tunnel Omni-Probe Planner – Combined Single‑File Version
+===================================================================
+All core, GUI, and CLI components in one script for easy deployment.
+Run with: python omniprobe_planner_combined.py
+"""
+
+import sys
+import os
+import csv
+import json
+import re
+import argparse
+import traceback
+import threading
+from datetime import datetime
+from dataclasses import dataclass
+from typing import List, Tuple, Optional, Dict, Any
+from decimal import Decimal, InvalidOperation
+
+import numpy as np
+from PyQt5 import QtCore, QtWidgets, QtGui
+import pyqtgraph as pg
+import pyqtgraph.opengl as gl
+from pyqtgraph.opengl import MeshData
+
+# ----------------------------------------------------------------------
+#  Force desktop OpenGL (fixes rendering issues on Windows)
+# ----------------------------------------------------------------------
+QtCore.QCoreApplication.setAttribute(QtCore.Qt.AA_UseDesktopOpenGL)
+
+# ----------------------------------------------------------------------
+#  Logging
+# ----------------------------------------------------------------------
+def get_logger(name):
+    import logging
+    log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+    os.makedirs(log_dir, exist_ok=True)
+    log_file = os.path.join(log_dir, f'omniprobe_{datetime.now().strftime("%Y%m%d")}.log')
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        fh = logging.FileHandler(log_file, encoding='utf-8')
+        fh.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+        logger.addHandler(fh)
+        ch = logging.StreamHandler()
+        ch.setFormatter(logging.Formatter('%(levelname)s: %(message)s'))
+        logger.addHandler(ch)
+    return logger
+
+logger = get_logger(__name__)
+
+# ----------------------------------------------------------------------
+#  Data Models
+# ----------------------------------------------------------------------
+@dataclass
+class Point3D:
+    x: float
+    y: float
+    z: float
+    id: Optional[str] = None
+    def as_tuple(self) -> Tuple[float, float, float]:
+        return (self.x, self.y, self.z)
+
+@dataclass
+class RouteResult:
+    tour: List[int]
+    ordered_measurements: List[List[Point3D]]
+    total_distance: float
+    closed_loop: bool
+    distance_metric: str
+    probe_type: str
+    reference_axis: Optional[str] = None
+    spacing_mm: Optional[float] = None
+    num_groups: Optional[int] = None
+    measurement_efficiency: Optional[float] = None
+    ungrouped_points: Optional[int] = None
+
+# ----------------------------------------------------------------------
+#  Point Generation
+# ----------------------------------------------------------------------
+def parse_number_cell(s: str) -> Optional[float]:
+    if not s or s.lower() in ('nan', 'null', 'none'):
+        return None
+    s = s.strip().replace('\u2212', '-').replace('\u2013', '-')
+    m = re.search(r"[\-\+]?\d+(?:[.,]\d+)?(?:[eE][\+\-]?\d+)?", s)
+    if m:
+        s = m.group(0)
+    comma_cnt = s.count(',')
+    dot_cnt = s.count('.')
+    if comma_cnt == 1 and dot_cnt == 0:
+        s = s.replace(',', '.')
+    elif comma_cnt >= 1 and dot_cnt >= 1:
+        s = s.replace(',', '')
+    else:
+        s = s.replace(',', '')
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+def load_points_from_csv(file_path: str, delimiter: str = ';') -> List[Point3D]:
+    points = []
+    with open(file_path, 'r', encoding='utf-8-sig') as f:
+        sample = f.read(1024)
+        f.seek(0)
+        try:
+            dialect = csv.Sniffer().sniff(sample, delimiters=',;|\t')
+            actual_delim = dialect.delimiter
+        except:
+            actual_delim = delimiter
+        reader = csv.reader(f, delimiter=actual_delim)
+        header = next(reader, None)
+        if not header:
+            raise ValueError("Empty CSV file")
+        has_id = any(h.strip().upper() == 'ID' for h in header[:4])
+        for row in reader:
+            if len(row) < 3:
+                continue
+            try:
+                if has_id and len(row) >= 4:
+                    pid = row[0].strip()
+                    x = parse_number_cell(row[1])
+                    y = parse_number_cell(row[2])
+                    z = parse_number_cell(row[3])
+                else:
+                    pid = None
+                    x = parse_number_cell(row[0])
+                    y = parse_number_cell(row[1])
+                    z = parse_number_cell(row[2])
+                if x is not None and y is not None and z is not None:
+                    points.append(Point3D(x, y, z, pid))
+            except:
+                continue
+    # remove duplicates
+    unique = {}
+    for p in points:
+        key = (round(p.x, 6), round(p.y, 6), round(p.z, 6))
+        if key not in unique:
+            unique[key] = p
+    return list(unique.values())
+
+def generate_grid_points(
+    x_min: float, x_max: float, x_step: float, x_dir: str,
+    y_min: float, y_max: float, y_step: float, y_dir: str,
+    z_min: float, z_max: float, z_step: float, z_dir: str,
+    priority: List[str],
+    plane_axis: Optional[str] = None,
+    plane_value: Optional[float] = None
+) -> List[Point3D]:
+    def frange(start, stop, step, direction):
+        vals = []
+        if direction == 'asc':
+            cur = start
+            while cur <= stop + 1e-9:
+                vals.append(cur)
+                cur += step
+        else:
+            cur = start
+            while cur >= stop - 1e-9:
+                vals.append(cur)
+                cur -= step
+        return vals
+    if plane_axis == 'x' and plane_value is not None:
+        x_seq = [plane_value]
+    else:
+        x_seq = frange(x_min, x_max, x_step, x_dir)
+    if plane_axis == 'y' and plane_value is not None:
+        y_seq = [plane_value]
+    else:
+        y_seq = frange(y_min, y_max, y_step, y_dir)
+    if plane_axis == 'z' and plane_value is not None:
+        z_seq = [plane_value]
+    else:
+        z_seq = frange(z_min, z_max, z_step, z_dir)
+    axes_map = {'x': x_seq, 'y': y_seq, 'z': z_seq}
+    a0, a1, a2 = priority
+    points = []
+    for v0 in axes_map[a0]:
+        for v1 in axes_map[a1]:
+            for v2 in axes_map[a2]:
+                coords = {a0: v0, a1: v1, a2: v2}
+                points.append(Point3D(coords['x'], coords['y'], coords['z']))
+    return points
+
+# ----------------------------------------------------------------------
+#  Triple Probe Grouping
+# ----------------------------------------------------------------------
+def group_triple_probe_points(
+    points: List[Point3D],
+    axis: str,
+    spacing_mm: float,
+    tolerance: float = 1e-6
+) -> Tuple[List[List[Point3D]], List[Point3D]]:
+    if len(points) < 3:
+        return [], points[:]
+    axis_idx = {'x': 0, 'y': 1, 'z': 2}[axis.lower()]
+    sorted_pts = sorted(points, key=lambda p: p.as_tuple()[axis_idx])
+    n = len(sorted_pts)
+    used = [False] * n
+    groups = []
+    for i in range(n):
+        if used[i]:
+            continue
+        p1 = sorted_pts[i]
+        p1_val = p1.as_tuple()[axis_idx]
+        candidates_p2, candidates_p3 = [], []
+        for j in range(i+1, n):
+            if used[j]:
+                continue
+            val = sorted_pts[j].as_tuple()[axis_idx]
+            dist = val - p1_val
+            if abs(dist - spacing_mm) <= tolerance:
+                candidates_p2.append(j)
+            elif abs(dist - 2*spacing_mm) <= tolerance:
+                candidates_p3.append(j)
+            if dist > 2*spacing_mm + tolerance:
+                break
+        if candidates_p2 and candidates_p3:
+            candidates_p2.sort(key=lambda j: abs(sorted_pts[j].as_tuple()[axis_idx] - (p1_val + spacing_mm)))
+            candidates_p3.sort(key=lambda j: abs(sorted_pts[j].as_tuple()[axis_idx] - (p1_val + 2*spacing_mm)))
+            p2_idx = candidates_p2[0]
+            p3_idx = candidates_p3[0]
+            p2_val = sorted_pts[p2_idx].as_tuple()[axis_idx]
+            p3_val = sorted_pts[p3_idx].as_tuple()[axis_idx]
+            if p1_val < p2_val < p3_val:
+                groups.append([p1, sorted_pts[p2_idx], sorted_pts[p3_idx]])
+                used[i] = used[p2_idx] = used[p3_idx] = True
+    ungrouped = [sorted_pts[i] for i in range(n) if not used[i]]
+    return groups, ungrouped
+
+# ----------------------------------------------------------------------
+#  Route Optimization
+# ----------------------------------------------------------------------
+def manhattan_distance(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
+    return abs(a[0]-b[0]) + abs(a[1]-b[1]) + abs(a[2]-b[2])
+
+def nearest_neighbor_tour(points: List[Point3D], start_idx: int = 0) -> List[int]:
+    n = len(points)
+    visited = [False] * n
+    tour = [start_idx]
+    visited[start_idx] = True
+    for _ in range(n-1):
+        curr = tour[-1]
+        best_dist = float('inf')
+        best_j = -1
+        for j in range(n):
+            if not visited[j]:
+                d = manhattan_distance(points[curr].as_tuple(), points[j].as_tuple())
+                if d < best_dist:
+                    best_dist = d
+                    best_j = j
+        if best_j != -1:
+            tour.append(best_j)
+            visited[best_j] = True
+    return tour
+
+def two_opt_optimize(points: List[Point3D], tour: List[int], max_iter: int = 100) -> List[int]:
+    n = len(tour)
+    if n <= 3:
+        return tour
+    improved = True
+    iteration = 0
+    best = tour[:]
+    best_dist = sum(manhattan_distance(points[best[i]].as_tuple(), points[best[i+1]].as_tuple())
+                    for i in range(len(best)-1))
+    while improved and iteration < max_iter:
+        improved = False
+        iteration += 1
+        for i in range(1, n-2):
+            for k in range(i+1, n-1):
+                new_tour = best[:i] + best[i:k+1][::-1] + best[k+1:]
+                new_dist = sum(manhattan_distance(points[new_tour[j]].as_tuple(),
+                                                  points[new_tour[j+1]].as_tuple())
+                               for j in range(len(new_tour)-1))
+                if new_dist < best_dist:
+                    best = new_tour
+                    best_dist = new_dist
+                    improved = True
+                    break
+            if improved:
+                break
+    return best
+
+def optimize_single_probe(
+    points: List[Point3D],
+    start_xyz: Optional[Tuple[float, float, float]] = None,
+    closed_loop: bool = False
+) -> RouteResult:
+    if not points:
+        raise ValueError("No points to optimize")
+    if start_xyz is not None:
+        start_idx = min(range(len(points)),
+                        key=lambda i: manhattan_distance(points[i].as_tuple(), start_xyz))
+    else:
+        start_idx = 0
+    tour = nearest_neighbor_tour(points, start_idx)
+    tour = two_opt_optimize(points, tour)
+    ordered = [[points[i]] for i in tour]
+    total = sum(manhattan_distance(points[tour[i]].as_tuple(), points[tour[i+1]].as_tuple())
+                for i in range(len(tour)-1))
+    if closed_loop and len(tour) > 1:
+        total += manhattan_distance(points[tour[-1]].as_tuple(), points[tour[0]].as_tuple())
+    return RouteResult(
+        tour=tour, ordered_measurements=ordered, total_distance=total,
+        closed_loop=closed_loop, distance_metric='manhattan', probe_type='single'
+    )
+
+def optimize_triple_probe(
+    points: List[Point3D],
+    axis: str,
+    spacing_mm: float,
+    start_xyz: Optional[Tuple[float, float, float]] = None,
+    closed_loop: bool = False
+) -> RouteResult:
+    groups, ungrouped = group_triple_probe_points(points, axis, spacing_mm)
+    if not groups:
+        raise ValueError("No valid triple-probe groups could be formed.")
+    logger.info(f"Formed {len(groups)} groups, {len(ungrouped)} points left ungrouped")
+    ref_points = [g[0] for g in groups]
+    if start_xyz is not None:
+        start_idx = min(range(len(ref_points)),
+                        key=lambda i: manhattan_distance(ref_points[i].as_tuple(), start_xyz))
+    else:
+        start_idx = 0
+    tour = nearest_neighbor_tour(ref_points, start_idx)
+    tour = two_opt_optimize(ref_points, tour)
+    ordered = [groups[i] for i in tour]
+    total = sum(manhattan_distance(ref_points[tour[i]].as_tuple(), ref_points[tour[i+1]].as_tuple())
+                for i in range(len(tour)-1))
+    if closed_loop and len(tour) > 1:
+        total += manhattan_distance(ref_points[tour[-1]].as_tuple(), ref_points[tour[0]].as_tuple())
+    efficiency = (len(groups)*3 / len(points)) * 100 if points else 0
+    return RouteResult(
+        tour=tour, ordered_measurements=ordered, total_distance=total,
+        closed_loop=closed_loop, distance_metric='manhattan', probe_type='triple',
+        reference_axis=axis, spacing_mm=spacing_mm, num_groups=len(groups),
+        measurement_efficiency=efficiency, ungrouped_points=len(ungrouped)
+    )
+
+# ----------------------------------------------------------------------
+#  Helper: Sphere mesh
+# ----------------------------------------------------------------------
+def create_sphere_mesh(radius=1.0, color=(1,0,0,1), pos=(0,0,0)):
+    mesh_data = MeshData.sphere(rows=20, cols=20, radius=radius)
+    mesh = gl.GLMeshItem(meshdata=mesh_data, smooth=True,
+                         drawEdges=False, drawFaces=True,
+                         faceColors=np.ones((mesh_data.faceCount(), 4)) * color)
+    mesh.translate(*pos)
+    return mesh
+
+# ----------------------------------------------------------------------
+#  GLViewWidget (3D viewer)
+# ----------------------------------------------------------------------
+class GLViewWidget(gl.GLViewWidget):
+    pointPicked = QtCore.pyqtSignal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setBackgroundColor('w')
+        self.opts['distance'] = 40
+        self.opts['azimuth'] = 45
+        self.opts['elevation'] = 30
+
+        self.axis = gl.GLAxisItem()
+        self.addItem(self.axis)
+        self.grid = gl.GLGridItem()
+        self.grid.scale(20, 20, 1)
+        self.addItem(self.grid)
+
+        self.points_scatter = None
+        self.route_line = None
+        self.start_marker = None
+        self.end_marker = None
+        self.offset_markers = []
+        self.points_data: List[Point3D] = []
+        self.block_box: Optional[gl.GLBoxItem] = None
+        self.point_positions = np.empty((0, 3))
+
+    def set_points(self, points: List[Point3D]):
+        print(f"[GL] set_points: {len(points)} points")
+        self.points_data = points
+        self.point_positions = np.array([p.as_tuple() for p in points])
+        if len(points) > 0:
+            print(f"X range: {self.point_positions[:,0].min():.2f} .. {self.point_positions[:,0].max():.2f}")
+            print(f"Y range: {self.point_positions[:,1].min():.2f} .. {self.point_positions[:,1].max():.2f}")
+            print(f"Z range: {self.point_positions[:,2].min():.2f} .. {self.point_positions[:,2].max():.2f}")
+
+        if self.points_scatter:
+            self.removeItem(self.points_scatter)
+        if len(points) == 0:
+            self.points_scatter = None
+            return
+
+        scatter = gl.GLScatterPlotItem()
+        scatter.setData(pos=self.point_positions, color=(0, 0, 1, 0.8), size=15)
+        self.addItem(scatter)
+        self.points_scatter = scatter
+
+        # Test cube at center
+        if len(points) > 0:
+            center = self.point_positions.mean(axis=0)
+            test_cube = gl.GLBoxItem()
+            test_cube.setSize(50, 50, 50)
+            test_cube.translate(center[0], center[1], center[2])
+            test_cube.setColor((1, 0, 0, 0.3))
+            self.addItem(test_cube)
+
+        self.auto_fit()
+        self.update()
+
+    def clear_route(self):
+        if self.route_line:
+            self.removeItem(self.route_line)
+            self.route_line = None
+        if self.start_marker:
+            self.removeItem(self.start_marker)
+            self.start_marker = None
+        if self.end_marker:
+            self.removeItem(self.end_marker)
+            self.end_marker = None
+        for m in self.offset_markers:
+            self.removeItem(m)
+        self.offset_markers.clear()
+
+    def set_route(self, route_result, all_points: List[Point3D]):
+        print(f"[GL] set_route: tour length {len(route_result.tour)}")
+        self.clear_route()
+        if not route_result.tour:
+            return
+
+        if route_result.probe_type == 'single':
+            ref_points = [all_points[i] for i in route_result.tour]
+        else:
+            ref_points = [all_points[i] for i in route_result.tour]
+
+        line_pts = np.array([p.as_tuple() for p in ref_points])
+        if route_result.closed_loop and len(line_pts) > 1:
+            line_pts = np.vstack([line_pts, line_pts[0]])
+
+        self.route_line = gl.GLLinePlotItem(pos=line_pts, color=(1, 0, 0, 1), width=4)
+        self.addItem(self.route_line)
+
+        if len(ref_points) > 0:
+            start_pos = ref_points[0].as_tuple()
+            self.start_marker = create_sphere_mesh(radius=2.0, color=(0,1,0,1), pos=start_pos)
+            self.addItem(self.start_marker)
+
+        if not route_result.closed_loop and len(ref_points) > 1:
+            end_pos = ref_points[-1].as_tuple()
+            self.end_marker = create_sphere_mesh(radius=2.0, color=(1,0.5,0,1), pos=end_pos)
+            self.addItem(self.end_marker)
+
+        if route_result.probe_type == 'triple' and route_result.ordered_measurements:
+            for group in route_result.ordered_measurements:
+                if len(group) == 3:
+                    p2, p3 = group[1], group[2]
+                    for probe, color in [(p2, (0,1,1,0.8)), (p3, (1,0,1,0.8))]:
+                        sphere = create_sphere_mesh(radius=1.5, color=color, pos=probe.as_tuple())
+                        self.addItem(sphere)
+                        self.offset_markers.append(sphere)
+
+        self.auto_fit()
+        self.update()
+
+    def set_block(self, bounds: Tuple[float,float,float,float,float,float], visible: bool = True):
+        if self.block_box:
+            self.removeItem(self.block_box)
+            self.block_box = None
+        if not visible:
+            return
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        self.block_box = gl.GLBoxItem()
+        self.block_box.setSize(xmax-xmin, ymax-ymin, zmax-zmin)
+        self.block_box.translate((xmin+xmax)/2, (ymin+ymax)/2, (zmin+zmax)/2)
+        self.block_box.setColor((0.8,0.8,0.8,0.2))
+        self.addItem(self.block_box)
+
+    def remove_block(self):
+        if self.block_box:
+            self.removeItem(self.block_box)
+            self.block_box = None
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and self.point_positions.shape[0] > 0:
+            pos = event.pos()
+            viewport = self.getViewport()
+            if viewport is None:
+                return
+            width = viewport.width()
+            height = viewport.height()
+            if width == 0 or height == 0:
+                return
+            x_ndc = (2.0 * pos.x() / width) - 1.0
+            y_ndc = 1.0 - (2.0 * pos.y() / height)
+
+            modelview = self.cameraState()['viewMatrix']
+            projection = self.projectionMatrix()
+            inv = (projection * modelview).inverted()[0]
+            near = QtGui.QVector3D(x_ndc, y_ndc, -1.0)
+            far = QtGui.QVector3D(x_ndc, y_ndc, 1.0)
+            near_world = inv.map(near)
+            far_world = inv.map(far)
+
+            ray_origin = np.array([near_world.x(), near_world.y(), near_world.z()])
+            ray_dir = far_world - near_world
+            ray_dir = ray_dir / np.linalg.norm(ray_dir)
+
+            p_vec = self.point_positions - ray_origin
+            cross = np.cross(p_vec, ray_dir)
+            distances = np.linalg.norm(cross, axis=1)
+            min_idx = np.argmin(distances)
+            if distances[min_idx] < 0.5:
+                self.pointPicked.emit(min_idx)
+        super().mousePressEvent(event)
+
+    def auto_fit(self):
+        if self.point_positions.shape[0] == 0:
+            return
+        center = self.point_positions.mean(axis=0)
+        span = self.point_positions.max(axis=0) - self.point_positions.min(axis=0)
+        max_span = max(span)
+        if max_span < 1e-6:
+            max_span = 100.0
+        dist = max_span * 0.8
+        if dist < 30:
+            dist = 30
+        self.opts['center'] = pg.Vector(center[0], center[1], center[2])
+        self.opts['distance'] = dist
+        self.opts['azimuth'] = 45
+        self.opts['elevation'] = 30
+        print(f"[GL] auto_fit: center={center}, distance={dist}")
+        self.update()
+
+# ----------------------------------------------------------------------
+#  Control Panel
+# ----------------------------------------------------------------------
+class ControlPanel(QtWidgets.QWidget):
+    sourceChanged = QtCore.pyqtSignal(str)
+    loadCsvRequested = QtCore.pyqtSignal()
+    generatePointsRequested = QtCore.pyqtSignal()
+    optimizeRequested = QtCore.pyqtSignal()
+    visualizePointsRequested = QtCore.pyqtSignal()
+    animateRequested = QtCore.pyqtSignal()
+    exportRequested = QtCore.pyqtSignal()
+    clearPointsRequested = QtCore.pyqtSignal()
+    deleteBlockRequested = QtCore.pyqtSignal()
+    resetViewRequested = QtCore.pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setup_ui()
+        self.connect_signals()
+
+    def setup_ui(self):
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        # Data Source
+        ds_group = QtWidgets.QGroupBox("1. Data Source")
+        ds_layout = QtWidgets.QVBoxLayout(ds_group)
+        self.source_combo = QtWidgets.QComboBox()
+        self.source_combo.addItems(["Load CSV", "Generate Grid"])
+        ds_layout.addWidget(self.source_combo)
+
+        self.csv_frame = QtWidgets.QWidget()
+        csv_layout = QtWidgets.QFormLayout(self.csv_frame)
+        self.csv_path_edit = QtWidgets.QLineEdit()
+        self.csv_browse_btn = QtWidgets.QPushButton("Browse...")
+        self.csv_delim = QtWidgets.QComboBox()
+        self.csv_delim.addItems([",", ";", "\t", "|"])
+        self.csv_delim.setCurrentText(";")
+        file_layout = QtWidgets.QHBoxLayout()
+        file_layout.addWidget(self.csv_path_edit)
+        file_layout.addWidget(self.csv_browse_btn)
+        csv_layout.addRow("CSV File:", file_layout)
+        csv_layout.addRow("Delimiter:", self.csv_delim)
+        self.load_btn = QtWidgets.QPushButton("Load CSV")
+        csv_layout.addRow(self.load_btn)
+        ds_layout.addWidget(self.csv_frame)
+
+        self.gen_frame = QtWidgets.QWidget()
+        gen_layout = QtWidgets.QFormLayout(self.gen_frame)
+        self.plane_axis = QtWidgets.QComboBox()
+        self.plane_axis.addItems(["none", "X=const", "Y=const", "Z=const"])
+        self.plane_value = QtWidgets.QLineEdit("0")
+        gen_layout.addRow("Plane:", self.plane_axis)
+        gen_layout.addRow("Value:", self.plane_value)
+
+        self.axis_widgets = {}
+        for ax in ['X', 'Y', 'Z']:
+            sub = QtWidgets.QWidget()
+            sub_layout = QtWidgets.QHBoxLayout(sub)
+            min_edit = QtWidgets.QLineEdit("0")
+            max_edit = QtWidgets.QLineEdit("100")
+            step_edit = QtWidgets.QLineEdit("10")
+            dir_combo = QtWidgets.QComboBox()
+            dir_combo.addItems(["asc", "desc"])
+            sub_layout.addWidget(QtWidgets.QLabel("Min:"))
+            sub_layout.addWidget(min_edit)
+            sub_layout.addWidget(QtWidgets.QLabel("Max:"))
+            sub_layout.addWidget(max_edit)
+            sub_layout.addWidget(QtWidgets.QLabel("Step:"))
+            sub_layout.addWidget(step_edit)
+            sub_layout.addWidget(QtWidgets.QLabel("Dir:"))
+            sub_layout.addWidget(dir_combo)
+            gen_layout.addRow(f"{ax} axis:", sub)
+            self.axis_widgets[ax.lower()] = (min_edit, max_edit, step_edit, dir_combo)
+
+        self.priority_combo = QtWidgets.QComboBox()
+        self.priority_combo.addItems(["x>y>z", "x>z>y", "y>x>z", "y>z>x", "z>x>y", "z>y>x"])
+        gen_layout.addRow("Priority:", self.priority_combo)
+        self.generate_btn = QtWidgets.QPushButton("Generate Points")
+        gen_layout.addRow(self.generate_btn)
+        ds_layout.addWidget(self.gen_frame)
+        layout.addWidget(ds_group)
+
+        # Probe Configuration
+        probe_group = QtWidgets.QGroupBox("2. Probe Configuration")
+        probe_layout = QtWidgets.QFormLayout(probe_group)
+        self.probe_type = QtWidgets.QComboBox()
+        self.probe_type.addItems(["Single Omni-Probe", "Triple Omni-Probe"])
+        probe_layout.addRow("Type:", self.probe_type)
+        self.triple_frame = QtWidgets.QWidget()
+        triple_layout = QtWidgets.QFormLayout(self.triple_frame)
+        self.spacing_axis = QtWidgets.QComboBox()
+        self.spacing_axis.addItems(["x", "y", "z"])
+        self.spacing_mm = QtWidgets.QLineEdit("50.0")
+        triple_layout.addRow("Spacing axis:", self.spacing_axis)
+        triple_layout.addRow("Spacing (mm):", self.spacing_mm)
+        probe_layout.addRow(self.triple_frame)
+        layout.addWidget(probe_group)
+
+        # Route Optimization
+        opt_group = QtWidgets.QGroupBox("3. Route Optimization")
+        opt_layout = QtWidgets.QFormLayout(opt_group)
+        self.start_x = QtWidgets.QLineEdit()
+        self.start_y = QtWidgets.QLineEdit()
+        self.start_z = QtWidgets.QLineEdit()
+        start_layout = QtWidgets.QHBoxLayout()
+        start_layout.addWidget(QtWidgets.QLabel("X:"))
+        start_layout.addWidget(self.start_x)
+        start_layout.addWidget(QtWidgets.QLabel("Y:"))
+        start_layout.addWidget(self.start_y)
+        start_layout.addWidget(QtWidgets.QLabel("Z:"))
+        start_layout.addWidget(self.start_z)
+        opt_layout.addRow("Start point (opt):", start_layout)
+        self.closed_loop = QtWidgets.QCheckBox("Closed loop")
+        opt_layout.addRow(self.closed_loop)
+        self.optimize_btn = QtWidgets.QPushButton("Optimize Route")
+        opt_layout.addRow(self.optimize_btn)
+        layout.addWidget(opt_group)
+
+        # Actions
+        action_group = QtWidgets.QGroupBox("4. Actions")
+        action_layout = QtWidgets.QVBoxLayout(action_group)
+        btn_grid = QtWidgets.QGridLayout()
+        self.viz_btn = QtWidgets.QPushButton("Visualize Points")
+        self.animate_btn = QtWidgets.QPushButton("Animate Route")
+        self.export_btn = QtWidgets.QPushButton("Export Route")
+        self.clear_btn = QtWidgets.QPushButton("Clear Points")
+        self.delete_block_btn = QtWidgets.QPushButton("Delete Block...")
+        self.reset_view_btn = QtWidgets.QPushButton("Reset View")
+        btn_grid.addWidget(self.viz_btn, 0, 0)
+        btn_grid.addWidget(self.animate_btn, 0, 1)
+        btn_grid.addWidget(self.export_btn, 1, 0)
+        btn_grid.addWidget(self.clear_btn, 1, 1)
+        btn_grid.addWidget(self.delete_block_btn, 2, 0)
+        btn_grid.addWidget(self.reset_view_btn, 2, 1)
+        action_layout.addLayout(btn_grid)
+        layout.addWidget(action_group)
+        layout.addStretch()
+
+        self.on_source_changed()
+        self.on_probe_type_changed()
+
+    def connect_signals(self):
+        self.source_combo.currentTextChanged.connect(self.on_source_changed)
+        self.probe_type.currentTextChanged.connect(self.on_probe_type_changed)
+        self.csv_browse_btn.clicked.connect(self.browse_csv)
+        self.load_btn.clicked.connect(self.loadCsvRequested.emit)
+        self.generate_btn.clicked.connect(self.generatePointsRequested.emit)
+        self.optimize_btn.clicked.connect(self.optimizeRequested.emit)
+        self.viz_btn.clicked.connect(self.visualizePointsRequested.emit)
+        self.animate_btn.clicked.connect(self.animateRequested.emit)
+        self.export_btn.clicked.connect(self.exportRequested.emit)
+        self.clear_btn.clicked.connect(self.clearPointsRequested.emit)
+        self.delete_block_btn.clicked.connect(self.deleteBlockRequested.emit)
+        self.reset_view_btn.clicked.connect(self.resetViewRequested.emit)
+
+    def on_source_changed(self):
+        is_csv = self.source_combo.currentText() == "Load CSV"
+        self.csv_frame.setVisible(is_csv)
+        self.gen_frame.setVisible(not is_csv)
+
+    def on_probe_type_changed(self):
+        is_triple = self.probe_type.currentText() == "Triple Omni-Probe"
+        self.triple_frame.setVisible(is_triple)
+
+    def browse_csv(self):
+        fname, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select CSV", "", "CSV files (*.csv);;All files (*.*)")
+        if fname:
+            self.csv_path_edit.setText(fname)
+
+    def get_csv_params(self):
+        return self.csv_path_edit.text(), self.csv_delim.currentText()
+
+    def get_generation_params(self):
+        plane_txt = self.plane_axis.currentText()
+        plane_axis = None
+        if plane_txt != "none":
+            plane_axis = {'X=const': 'x', 'Y=const': 'y', 'Z=const': 'z'}[plane_txt]
+        plane_val = float(self.plane_value.text()) if plane_axis else None
+        axes = {}
+        for ax, (min_ed, max_ed, step_ed, dir_cb) in self.axis_widgets.items():
+            axes[ax] = {
+                'min': float(min_ed.text()),
+                'max': float(max_ed.text()),
+                'step': float(step_ed.text()),
+                'dir': dir_cb.currentText()
+            }
+        priority = self.priority_combo.currentText().split('>')
+        return {
+            'axes': axes,
+            'priority': priority,
+            'plane_axis': plane_axis,
+            'plane_value': plane_val
+        }
+
+    def get_probe_params(self):
+        is_triple = self.probe_type.currentText() == "Triple Omni-Probe"
+        return {
+            'type': 'triple' if is_triple else 'single',
+            'spacing_axis': self.spacing_axis.currentText().lower(),
+            'spacing_mm': float(self.spacing_mm.text()) if is_triple else None
+        }
+
+    def get_optimization_params(self):
+        start = None
+        if self.start_x.text() and self.start_y.text() and self.start_z.text():
+            start = (float(self.start_x.text()), float(self.start_y.text()), float(self.start_z.text()))
+        return {
+            'start_xyz': start,
+            'closed_loop': self.closed_loop.isChecked()
+        }
+
+# ----------------------------------------------------------------------
+#  Dialogs
+# ----------------------------------------------------------------------
+class DeleteBlockDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Delete Points in Block")
+        self.setModal(True)
+        self.setMinimumWidth(400)
+        layout = QtWidgets.QFormLayout(self)
+        self.bounds = {}
+        for ax in ['X', 'Y', 'Z']:
+            min_edit = QtWidgets.QLineEdit()
+            max_edit = QtWidgets.QLineEdit()
+            hbox = QtWidgets.QHBoxLayout()
+            hbox.addWidget(QtWidgets.QLabel("Min:"))
+            hbox.addWidget(min_edit)
+            hbox.addWidget(QtWidgets.QLabel("Max:"))
+            hbox.addWidget(max_edit)
+            layout.addRow(f"{ax} axis:", hbox)
+            self.bounds[ax.lower()] = (min_edit, max_edit)
+        btns = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        btns.accepted.connect(self.accept)
+        btns.rejected.connect(self.reject)
+        layout.addRow(btns)
+
+    def get_bounds(self):
+        try:
+            xmin = float(self.bounds['x'][0].text())
+            xmax = float(self.bounds['x'][1].text())
+            ymin = float(self.bounds['y'][0].text())
+            ymax = float(self.bounds['y'][1].text())
+            zmin = float(self.bounds['z'][0].text())
+            zmax = float(self.bounds['z'][1].text())
+            if xmin > xmax or ymin > ymax or zmin > zmax:
+                raise ValueError
+            return (xmin, xmax, ymin, ymax, zmin, zmax)
+        except:
+            return None
+
+class InstructionsDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Instructions")
+        self.resize(700, 600)
+        layout = QtWidgets.QVBoxLayout(self)
+        text = QtWidgets.QTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText("""FKFS Wind Tunnel Omni-Probe Planner – Instructions
+
+1. Data Source
+   - Load CSV: Provide a file with X, Y, Z columns (optional ID column). Delimiter can be set.
+   - Generate Grid: Define ranges, step sizes, direction, and scan priority. Optionally constrain to a plane.
+
+2. Probe Configuration
+   - Single Omni-Probe: Traditional single‑probe measurements.
+   - Triple Omni-Probe: Three probes spaced along an axis (X, Y, or Z). Set spacing (mm). The reference probe (P1) is the smallest coordinate on that axis.
+
+3. Route Optimization
+   - Manhattan distance (grid‑based movement) is used.
+   - Optional start point (X, Y, Z) and closed loop.
+   - Click "Optimize Route" – the route is computed in a background thread.
+
+4. Visualization
+   - Points are shown as blue dots.
+   - The optimized route is a red line. Start: green sphere, End: orange sphere (if open loop).
+   - Triple probe: additional cyan (P2) and magenta (P3) spheres.
+   - Left‑click on a point to delete it immediately (the route is automatically cleared).
+   - Use "Reset View" to auto‑center the camera.
+
+5. Deleting a Block of Points
+   - Use "Delete Block..." to remove all points inside a user‑defined 3D box.
+   - A translucent block will appear in the 3D view.
+   - After deletion, you must re‑optimize the route.
+
+6. Export
+   - Saves the optimized route to a structured CSV file with full metadata, probe identifiers, and notes.
+
+For CLI usage: python omniprobe_planner_combined.py --config config.json --output route.csv
+        """)
+        layout.addWidget(text)
+        btn = QtWidgets.QPushButton("Close")
+        btn.clicked.connect(self.accept)
+        layout.addWidget(btn)
+
+# ----------------------------------------------------------------------
+#  Worker Thread
+# ----------------------------------------------------------------------
+class WorkerThread(QtCore.QThread):
+    finished = QtCore.pyqtSignal(object, object)
+
+    def __init__(self, func, args=(), kwargs={}):
+        super().__init__()
+        self.func = func
+        self.args = args
+        self.kwargs = kwargs
+
+    def run(self):
+        try:
+            result = self.func(*self.args, **self.kwargs)
+            self.finished.emit(result, None)
+        except Exception as e:
+            self.finished.emit(None, e)
+
+# ----------------------------------------------------------------------
+#  Main Window
+# ----------------------------------------------------------------------
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("FKFS Wind Tunnel - Omni-Probe Planner")
+        self.resize(1400, 900)
+
+        self.points: List[Point3D] = []
+        self.route_result: Optional[RouteResult] = None
+        self.block_bounds = None
+
+        self.central_widget = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+        self.setCentralWidget(self.central_widget)
+
+        self.control_panel = ControlPanel()
+        self.central_widget.addWidget(self.control_panel)
+
+        self.viewer = GLViewWidget()
+        self.central_widget.addWidget(self.viewer)
+
+        self.statusBar().showMessage("Ready")
+        self.progress_bar = QtWidgets.QProgressBar()
+        self.progress_bar.setMaximum(100)
+        self.statusBar().addPermanentWidget(self.progress_bar)
+
+        self.connect_signals()
+
+    def connect_signals(self):
+        self.control_panel.loadCsvRequested.connect(self.load_csv)
+        self.control_panel.generatePointsRequested.connect(self.generate_points)
+        self.control_panel.optimizeRequested.connect(self.optimize_route)
+        self.control_panel.visualizePointsRequested.connect(self.visualize_points)
+        self.control_panel.animateRequested.connect(self.animate_route)
+        self.control_panel.exportRequested.connect(self.export_route)
+        self.control_panel.clearPointsRequested.connect(self.clear_points)
+        self.control_panel.deleteBlockRequested.connect(self.show_delete_block_dialog)
+        self.control_panel.resetViewRequested.connect(self.reset_view)
+        self.viewer.pointPicked.connect(self.delete_point_by_index)
+
+    def run_task(self, func, args=(), kwargs={}, callback=None):
+        self.progress_bar.setValue(0)
+        self.statusBar().showMessage("Working...")
+        self.setEnabled(False)
+        self.worker = WorkerThread(func, args, kwargs)
+        self.worker.finished.connect(lambda res, err: self.task_finished(res, err, callback))
+        self.worker.start()
+
+    def task_finished(self, result, error, callback):
+        self.setEnabled(True)
+        self.progress_bar.setValue(100)
+        if error:
+            self.statusBar().showMessage(f"Error: {str(error)}")
+            QtWidgets.QMessageBox.critical(self, "Error", str(error))
+            logger.error(traceback.format_exc())
+        else:
+            self.statusBar().showMessage("Done")
+            if callback:
+                callback(result)
+        self.progress_bar.setValue(0)
+
+    def load_csv(self):
+        path, delim = self.control_panel.get_csv_params()
+        if not path:
+            QtWidgets.QMessageBox.warning(self, "No File", "Please select a CSV file.")
+            return
+        self.run_task(load_points_from_csv, args=(path, delim), callback=self.on_points_loaded)
+
+    def on_points_loaded(self, points):
+        self.points = points
+        self.route_result = None
+        self.viewer.set_points(points)
+        self.statusBar().showMessage(f"Loaded {len(points)} points")
+        logger.info(f"Loaded {len(points)} points from CSV")
+
+    def generate_points(self):
+        params = self.control_panel.get_generation_params()
+        axes = params['axes']
+        try:
+            pts = generate_grid_points(
+                axes['x']['min'], axes['x']['max'], axes['x']['step'], axes['x']['dir'],
+                axes['y']['min'], axes['y']['max'], axes['y']['step'], axes['y']['dir'],
+                axes['z']['min'], axes['z']['max'], axes['z']['step'], axes['z']['dir'],
+                params['priority'],
+                params['plane_axis'], params['plane_value']
+            )
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Generation Error", str(e))
+            return
+        self.points = pts
+        self.route_result = None
+        self.viewer.set_points(pts)
+        self.statusBar().showMessage(f"Generated {len(pts)} points")
+        logger.info(f"Generated {len(pts)} points")
+
+    def optimize_route(self):
+        if not self.points:
+            QtWidgets.QMessageBox.warning(self, "No Points", "Load or generate points first.")
+            return
+        probe = self.control_panel.get_probe_params()
+        opt = self.control_panel.get_optimization_params()
+        if probe['type'] == 'single':
+            self.run_task(optimize_single_probe,
+                          args=(self.points, opt['start_xyz'], opt['closed_loop']),
+                          callback=self.on_route_optimized)
+        else:
+            self.run_task(optimize_triple_probe,
+                          args=(self.points, probe['spacing_axis'], probe['spacing_mm'],
+                                opt['start_xyz'], opt['closed_loop']),
+                          callback=self.on_route_optimized)
+
+    def on_route_optimized(self, route: RouteResult):
+        self.route_result = route
+        self.viewer.set_route(route, self.points)
+        self.statusBar().showMessage(f"Route optimized: {route.total_distance:.2f} mm")
+        logger.info(f"Route optimized: {route.total_distance:.2f} mm, {len(route.tour)} stops")
+
+    def visualize_points(self):
+        self.viewer.set_points(self.points)
+        self.viewer.clear_route()
+        self.statusBar().showMessage("Visualized points")
+
+    def animate_route(self):
+        if not self.route_result:
+            QtWidgets.QMessageBox.warning(self, "No Route", "Optimize a route first.")
+            return
+        QtWidgets.QMessageBox.information(self, "Animation", "Route line displayed. Use mouse to orbit.")
+
+    def export_route(self):
+        if not self.route_result:
+            QtWidgets.QMessageBox.warning(self, "No Route", "Optimize a route first.")
+            return
+        fname, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export Route", "route.csv", "CSV files (*.csv)")
+        if not fname:
+            return
+        try:
+            self._write_route_csv(fname)
+            self.statusBar().showMessage(f"Exported to {fname}")
+        except Exception as e:
+            QtWidgets.QMessageBox.critical(self, "Export Error", str(e))
+
+    def _write_route_csv(self, filename):
+        with open(filename, 'w', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f, delimiter=';')
+            writer.writerow(["# FKFS Wind Tunnel Omni-Probe Route"])
+            writer.writerow(["# Generated:", datetime.now().isoformat()])
+            writer.writerow(["# Total Distance (mm):", f"{self.route_result.total_distance:.2f}"])
+            writer.writerow(["# Stops:", len(self.route_result.tour)])
+            writer.writerow(["# Probe Type:", self.route_result.probe_type])
+            if self.route_result.probe_type == 'triple':
+                writer.writerow(["# Spacing axis:", self.route_result.reference_axis])
+                writer.writerow(["# Spacing (mm):", self.route_result.spacing_mm])
+                writer.writerow(["# Groups:", self.route_result.num_groups])
+                writer.writerow(["# Efficiency:", f"{self.route_result.measurement_efficiency:.1f}%"])
+            writer.writerow([])
+            writer.writerow(["StopIndex", "Probe", "X", "Y", "Z", "Note", "IsReference"])
+            stop_idx = 1
+            for group in self.route_result.ordered_measurements:
+                for i, pt in enumerate(group):
+                    probe_num = f"P{i+1}" if self.route_result.probe_type == 'triple' else "P1"
+                    is_ref = "YES" if i == 0 else "NO"
+                    note = f"Stop {stop_idx}" + (f" - P{i+1}" if self.route_result.probe_type == 'triple' else "")
+                    writer.writerow([stop_idx, probe_num, f"{pt.x:.6f}", f"{pt.y:.6f}", f"{pt.z:.6f}", note, is_ref])
+                stop_idx += 1
+
+    def clear_points(self):
+        if self.points and QtWidgets.QMessageBox.question(self, "Clear", f"Clear {len(self.points)} points?") == QtWidgets.QMessageBox.Yes:
+            self.points = []
+            self.route_result = None
+            self.viewer.set_points([])
+            self.viewer.clear_route()
+            self.viewer.remove_block()
+            self.statusBar().showMessage("Points cleared")
+
+    def show_delete_block_dialog(self):
+        if not self.points:
+            QtWidgets.QMessageBox.information(self, "No Points", "No points to delete.")
+            return
+        dlg = DeleteBlockDialog(self)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            bounds = dlg.get_bounds()
+            if bounds:
+                self.delete_points_in_block(bounds)
+
+    def delete_points_in_block(self, bounds):
+        xmin, xmax, ymin, ymax, zmin, zmax = bounds
+        new_points = [p for p in self.points if not (xmin <= p.x <= xmax and ymin <= p.y <= ymax and zmin <= p.z <= zmax)]
+        removed = len(self.points) - len(new_points)
+        if removed == 0:
+            QtWidgets.QMessageBox.information(self, "No Change", "No points inside the block.")
+            return
+        self.points = new_points
+        self.route_result = None
+        self.viewer.set_points(self.points)
+        self.viewer.clear_route()
+        self.viewer.set_block(bounds, visible=True)
+        self.block_bounds = bounds
+        self.statusBar().showMessage(f"Removed {removed} points.")
+        logger.info(f"Deleted {removed} points in block {bounds}")
+
+    def delete_point_by_index(self, idx):
+        if idx < 0 or idx >= len(self.points):
+            return
+        pt = self.points[idx]
+        reply = QtWidgets.QMessageBox.question(self, "Delete Point", f"Delete point ({pt.x:.2f}, {pt.y:.2f}, {pt.z:.2f})?")
+        if reply == QtWidgets.QMessageBox.Yes:
+            del self.points[idx]
+            self.route_result = None
+            self.viewer.set_points(self.points)
+            self.viewer.clear_route()
+            self.statusBar().showMessage(f"Deleted point. {len(self.points)} remaining.")
+
+    def reset_view(self):
+        self.viewer.auto_fit()
+
+    def show_instructions(self):
+        dlg = InstructionsDialog(self)
+        dlg.exec_()
+
+# ----------------------------------------------------------------------
+#  CLI Handler
+# ----------------------------------------------------------------------
+def process_configuration(config_file: str, output_file: str, verbose: bool = False):
+    with open(config_file, 'r') as f:
+        config = json.load(f)
+
+    if 'axes' not in config or 'priority' not in config:
+        raise ValueError("Config must contain 'axes' and 'priority'")
+
+    if 'csv_file' in config:
+        points = load_points_from_csv(config['csv_file'], config.get('delimiter', ';'))
+    else:
+        axes = config['axes']
+        plane = config.get('plane', {})
+        plane_axis = plane.get('axis')
+        plane_value = plane.get('value')
+        points = generate_grid_points(
+            axes['x']['min'], axes['x']['max'], axes['x']['step'], axes['x'].get('dir', 'asc'),
+            axes['y']['min'], axes['y']['max'], axes['y']['step'], axes['y'].get('dir', 'asc'),
+            axes['z']['min'], axes['z']['max'], axes['z']['step'], axes['z'].get('dir', 'asc'),
+            config['priority'].split('>'),
+            plane_axis, plane_value
+        )
+
+    probe = config.get('probe', {'type': 'single'})
+    opt = config.get('optimization', {})
+    closed_loop = opt.get('closed_loop', False)
+    start_xyz = tuple(opt.get('start', [])) if 'start' in opt else None
+
+    if probe['type'] == 'single':
+        route = optimize_single_probe(points, start_xyz, closed_loop)
+    else:
+        route = optimize_triple_probe(points, probe['spacing_axis'], probe['spacing_mm'],
+                                      start_xyz, closed_loop)
+
+    with open(output_file, 'w', newline='', encoding='utf-8') as f:
+        writer = csv.writer(f, delimiter=';')
+        writer.writerow(["# FKFS Wind Tunnel Omni-Probe Route (CLI)"])
+        writer.writerow(["# Generated:", datetime.now().isoformat()])
+        writer.writerow(["# Total Distance (mm):", f"{route.total_distance:.2f}"])
+        writer.writerow(["# Stops:", len(route.tour)])
+        writer.writerow(["# Probe Type:", route.probe_type])
+        if route.probe_type == 'triple':
+            writer.writerow(["# Spacing axis:", route.reference_axis])
+            writer.writerow(["# Spacing (mm):", route.spacing_mm])
+            writer.writerow(["# Groups:", route.num_groups])
+            writer.writerow(["# Efficiency:", f"{route.measurement_efficiency:.1f}%"])
+        writer.writerow([])
+        writer.writerow(["StopIndex", "Probe", "X", "Y", "Z", "Note", "IsReference"])
+        stop_idx = 1
+        for group in route.ordered_measurements:
+            for i, pt in enumerate(group):
+                probe_num = f"P{i+1}" if route.probe_type == 'triple' else "P1"
+                is_ref = "YES" if i == 0 else "NO"
+                note = f"Stop {stop_idx}" + (f" - P{i+1}" if route.probe_type == 'triple' else "")
+                writer.writerow([stop_idx, probe_num, f"{pt.x:.6f}", f"{pt.y:.6f}", f"{pt.z:.6f}", note, is_ref])
+            stop_idx += 1
+
+    if verbose:
+        print(f"Route written to {output_file}")
+        print(f"Total distance: {route.total_distance:.2f} mm, {len(route.tour)} stops")
+    logger.info(f"CLI processing completed: {output_file}")
+
+# ----------------------------------------------------------------------
+#  Main Entry Point
+# ----------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description="FKFS Wind Tunnel Omni-Probe Planner")
+    parser.add_argument('--config', '-c', help='JSON configuration file for CLI mode')
+    parser.add_argument('--output', '-o', default='route_output.csv', help='Output CSV file (CLI mode)')
+    parser.add_argument('--verbose', '-v', action='store_true', help='Verbose output')
+    args = parser.parse_args()
+
+    if args.config:
+        try:
+            process_configuration(args.config, args.output, args.verbose)
+        except Exception as e:
+            print(f"Error: {e}")
+            sys.exit(1)
+    else:
+        app = QtWidgets.QApplication(sys.argv)
+        window = MainWindow()
+        window.show()
+        sys.exit(app.exec_())
+
+if __name__ == '__main__':
+    main()
